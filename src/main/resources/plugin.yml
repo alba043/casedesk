@@ -1,0 +1,30 @@
+name: CaseDesk
+version: '${version}'
+main: io.github.casedesk.CaseDeskPlugin
+api-version: '1.21.11'
+description: Player reports and a staff dashboard.
+commands:
+  report:
+    description: Submit a report against a player.
+    usage: /report <player> <reason>
+    permission: casedesk.report
+  reports:
+    description: Open the staff report dashboard.
+    permission: casedesk.reports
+  casedesk:
+    description: Reload CaseDesk or permanently reset all reports and ticket IDs.
+    usage: /casedesk <reload|resetcounter>
+    permission: casedesk.reload;casedesk.resetcounter
+permissions:
+  casedesk.report:
+    description: Submit player reports.
+    default: true
+  casedesk.reports:
+    description: View and manage player reports and receive report notifications.
+    default: op
+  casedesk.reload:
+    description: Reload CaseDesk report data from disk.
+    default: op
+  casedesk.resetcounter:
+    description: Permanently clear all reports and restart ticket IDs at 1.
+    default: op
