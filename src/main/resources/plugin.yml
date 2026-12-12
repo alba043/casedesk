@@ -1,7 +1,7 @@
 name: CaseDesk
 version: '${version}'
 main: io.github.casedesk.CaseDeskPlugin
-api-version: '1.21.11'
+api-version: '1.21.6'
 description: Player reports and a staff dashboard.
 commands:
   report:
