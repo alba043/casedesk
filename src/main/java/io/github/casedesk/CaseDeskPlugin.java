@@ -1,7 +1,6 @@
 package io.github.casedesk;
 
 import net.kyori.adventure.text.Component;
-import net.kyori.adventure.text.serializer.legacy.LegacyComponentSerializer;
 import org.bukkit.Bukkit;
 import org.bukkit.OfflinePlayer;
 import org.bukkit.Sound;
@@ -29,28 +28,41 @@ public final class CaseDeskPlugin extends JavaPlugin {
             "reload", "casedesk.reload",
             "resetcounter", "casedesk.resetcounter"
     );
-    private static final String REPORT_PREFIX = "&6&l⚑ REPORT&r &8• &f";
-    private static final String ERROR_PREFIX = "&c&l⚠ ERROR&r &8• &f";
     private static final Pattern USERNAME = Pattern.compile("[A-Za-z0-9_]{1,16}");
-    private static final long COOLDOWN = TimeUnit.SECONDS.toNanos(15);
 
     private final Map<UUID, Long> lastSubmission = new HashMap<>();
     private final Map<UUID, Object> pending = new HashMap<>();
     private ReportStore store;
     private ReportMenus menus;
+    private CaseDeskConfig config;
 
     @Override
     public void onEnable() {
         try {
+            saveDefaultConfig();
+            config = loadSettings();
             store = new ReportStore(getDataFolder().toPath().resolve("reports.yml"));
         } catch (IOException | InvalidConfigurationException exception) {
-            getLogger().log(Level.SEVERE, "Could not load reports.yml. Disabling CaseDesk.", exception);
+            getLogger().log(Level.SEVERE, "Could not load config.yml or reports.yml. Disabling CaseDesk.", exception);
             Bukkit.getPluginManager().disablePlugin(this);
             return;
         }
 
         menus = new ReportMenus(this, store);
         Bukkit.getPluginManager().registerEvents(menus, this);
+        updatePermissionMessages();
+        Bukkit.getScheduler().runTaskTimer(this, this::pruneCooldowns, 1200L, 1200L);
+    }
+
+    private CaseDeskConfig loadSettings() throws IOException, InvalidConfigurationException {
+        return new CaseDeskConfig(getDataFolder().toPath().resolve("config.yml"), getResource("config.yml"));
+    }
+
+    private void updatePermissionMessages() {
+        Component denied = message("no-permission", Map.of());
+        for (String command : List.of("report", "reports", "casedesk")) {
+            getCommand(command).permissionMessage(denied);
+        }
     }
 
     @Override
@@ -69,7 +81,7 @@ public final class CaseDeskPlugin extends JavaPlugin {
             return true;
         }
         if (!(sender instanceof Player player)) {
-            sender.sendMessage("This command is only available to players.");
+            sender.sendMessage(message("players-only", Map.of()));
             return true;
         }
         if (command.getName().equals("reports")) {
@@ -105,30 +117,35 @@ public final class CaseDeskPlugin extends JavaPlugin {
         String action = args.length == 1 ? args[0].toLowerCase(Locale.ROOT) : "";
         String permission = ADMIN_PERMISSIONS.get(action);
         if (permission == null) {
-            sender.sendMessage("Usage: /" + label + " <" + String.join("|", adminActions(sender)) + ">");
+            sender.sendMessage(message("admin-usage", Map.of("command", label, "actions", String.join("|", adminActions(sender)))));
             return;
         }
         if (!sender.hasPermission(permission)) {
-            sender.sendMessage(text(ERROR_PREFIX + "You do not have permission to use this command."));
+            sender.sendMessage(message("no-permission", Map.of()));
             return;
         }
 
         try {
             if (action.equals("reload")) {
+                saveDefaultConfig();
+                CaseDeskConfig nextConfig = loadSettings();
                 store.reload();
+                pruneCooldowns();
+                config = nextConfig;
+                updatePermissionMessages();
                 menus.closeAll();
-                sender.sendMessage(text("&aCaseDesk reports reloaded."));
+                sender.sendMessage(message("reloaded", Map.of()));
             } else {
                 int removed = store.reports().size();
                 store.reset();
                 pending.clear();
                 menus.closeAll();
                 getLogger().info(sender.getName() + " reset the report counter and cleared " + removed + " report(s).");
-                sender.sendMessage(text("&aCleared " + removed + " report(s). The next ticket will be #1."));
+                sender.sendMessage(message("counter-reset", Map.of("count", removed)));
             }
         } catch (IOException | InvalidConfigurationException exception) {
             getLogger().log(Level.SEVERE, "Could not " + action + " CaseDesk reports.", exception);
-            sender.sendMessage(text(ERROR_PREFIX + "The operation failed. See the server log for details."));
+            sender.sendMessage(message("admin-error", Map.of()));
         }
     }
 
@@ -142,32 +159,32 @@ public final class CaseDeskPlugin extends JavaPlugin {
 
     private void report(Player player, String[] args) {
         UUID reporterId = player.getUniqueId();
-        Long submittedAt = lastSubmission.get(reporterId);
-        if (submittedAt != null && System.nanoTime() - submittedAt < COOLDOWN) {
-            error(player, "Please wait 15 seconds before reporting again.");
+        long remaining = cooldownRemaining(reporterId);
+        if (remaining > 0) {
+            error(player, "cooldown", Map.of("seconds", Math.ceilDiv(remaining, TimeUnit.SECONDS.toNanos(1))));
             return;
         }
         if (args.length == 0) {
-            error(player, "Usage: &c/report <player> <reason>");
+            error(player, "report-usage", Map.of());
             return;
         }
         String reason = String.join(" ", Arrays.copyOfRange(args, 1, args.length)).strip();
         if (reason.isEmpty()) {
-            error(player, "Please give a clear reason for the report.");
+            error(player, "missing-reason", Map.of());
             return;
         }
 
         String name = args[0];
         if (!USERNAME.matcher(name).matches()) {
-            error(player, "Enter a valid Minecraft player name.");
+            error(player, "invalid-player", Map.of());
             return;
         }
         if (player.getName().equalsIgnoreCase(name)) {
-            error(player, "You cannot report yourself.");
+            error(player, "self-report", Map.of());
             return;
         }
         if (pending.containsKey(reporterId)) {
-            error(player, "Your previous report is still being processed.");
+            error(player, "pending-report", Map.of());
             return;
         }
 
@@ -191,9 +208,9 @@ public final class CaseDeskPlugin extends JavaPlugin {
                     return;
                 }
                 if (failure != null) {
-                    error(player, "Player lookup failed. Please try again.");
+                    error(player, "lookup-error", Map.of());
                 } else if (profile.getId() == null) {
-                    error(player, "Could not find player &b" + name + "&f.");
+                    error(player, "player-not-found", Map.of("player", name));
                 } else {
                     fileReport(player, profile.getId(), profile.getName() == null ? name : profile.getName(), reason);
                 }
@@ -204,7 +221,7 @@ public final class CaseDeskPlugin extends JavaPlugin {
     private void fileReport(Player player, UUID accusedId, String accused, String reason) {
         UUID reporterId = player.getUniqueId();
         if (accusedId.equals(reporterId)) {
-            error(player, "You cannot report yourself.");
+            error(player, "self-report", Map.of());
             return;
         }
 
@@ -216,20 +233,27 @@ public final class CaseDeskPlugin extends JavaPlugin {
             return;
         }
 
-        long submittedAt = System.nanoTime();
-        lastSubmission.put(reporterId, submittedAt);
-        Bukkit.getScheduler().runTaskLater(this, () -> lastSubmission.remove(reporterId, submittedAt), 300L);
-        player.sendMessage(text("&a✔ &fYour report against &b" + accused + " &fhas been filed (&e#" + report.id() + "&f)."));
+        if (config.cooldownSeconds() > 0) {
+            lastSubmission.put(reporterId, System.nanoTime());
+        }
+        player.sendMessage(message("submitted", Map.of("accused", accused, "id", report.id())));
         sound(player, Sound.ENTITY_EXPERIENCE_ORB_PICKUP, 1.2f);
-        notifyStaff(withReason(REPORT_PREFIX + "New ticket &b#" + report.id() + " &fagainst &c" + accused
-                + " &fby &b" + player.getName() + "&f: &7", reason), true);
+        notifyStaff(message("new-report", Map.of("id", report.id(), "accused", accused,
+                "reporter", player.getName(), "reason", reason)), true);
     }
 
-    void notifyStaff(String message) {
-        notifyStaff(text(REPORT_PREFIX + message), false);
+    private long cooldownRemaining(UUID reporter) {
+        Long submittedAt = lastSubmission.get(reporter);
+        return submittedAt == null ? 0 : TimeUnit.SECONDS.toNanos(config.cooldownSeconds()) - (System.nanoTime() - submittedAt);
     }
 
-    private void notifyStaff(Component message, boolean ring) {
+    private void pruneCooldowns() {
+        long now = System.nanoTime();
+        long cooldown = TimeUnit.SECONDS.toNanos(config.cooldownSeconds());
+        lastSubmission.values().removeIf(submittedAt -> now - submittedAt >= cooldown);
+    }
+
+    void notifyStaff(Component message, boolean ring) {
         for (Player staff : Bukkit.getOnlinePlayers()) {
             if (staff.hasPermission(STAFF_PERMISSION)) {
                 staff.sendMessage(message);
@@ -242,11 +266,11 @@ public final class CaseDeskPlugin extends JavaPlugin {
 
     void saveError(Player player, IOException exception) {
         getLogger().log(Level.SEVERE, "Could not save reports.yml", exception);
-        error(player, "Could not save the report. Please try again.");
+        error(player, "save-error", Map.of());
     }
 
-    static void error(Player player, String message) {
-        player.sendMessage(text(ERROR_PREFIX + message));
+    void error(Player player, String key, Map<String, ?> placeholders) {
+        player.sendMessage(message(key, placeholders));
         sound(player, Sound.BLOCK_NOTE_BLOCK_BASS, 0.5f);
     }
 
@@ -254,12 +278,11 @@ public final class CaseDeskPlugin extends JavaPlugin {
         player.playSound(player.getLocation(), sound, 1.0f, pitch);
     }
 
-    static Component text(String message) {
-        return LegacyComponentSerializer.legacyAmpersand().deserialize(message);
+    Component message(String key, Map<String, ?> placeholders) {
+        return config.text("messages." + key, placeholders);
     }
 
-    static Component withReason(String prefix, String reason) {
-        return text(prefix + "%reason%").replaceText(builder ->
-                builder.matchLiteral("%reason%").replacement(Component.text(reason)));
+    Component menuText(String key, Map<String, ?> placeholders) {
+        return config.text("menus." + key, placeholders);
     }
 }
